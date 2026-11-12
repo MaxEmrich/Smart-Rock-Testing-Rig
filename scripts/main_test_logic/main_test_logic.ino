@@ -1,3 +1,5 @@
+#include <Loom_Manager.h>
+
 /**
  * In lab use case example for the SmartRock project
  * IN DEVELOPMENT CODE - MAY BE UNSTABLE
@@ -7,13 +9,14 @@
  */
 
 
-// ---- INLCUDED LIBRARIES, MOSTLY OPENS/LOOM ----
+// ---- INCLUDED LIBRARIES, MOSTLY OPENS/LOOM ----
 //============================================================
 #include <Loom_Manager.h>
 #include <Hardware/Loom_Hypnos/Loom_Hypnos.h>
 #include <Sensors/I2C/Loom_ADS1115/Loom_ADS1115.h>
 #include <Sensors/I2C/Loom_MS5803/Loom_MS5803.h>
-#include <Sensors/I2C/Loom_VCNL4030/Loom_VCNL4030.h>
+#include <Sensors/I2C/Loom_VCNL4020/Loom_VCNL4020.h>
+//#include <Adafruit_VCNL4030.h>
 #include <Sensors/Loom_Analog/Loom_Analog.h>
 #include <Wire.h>
 #include <Adafruit_SleepyDog.h>
@@ -85,21 +88,21 @@ Manager manager("Data", 1);
 Loom_Analog analog(manager);
 
   // OPEnS Hypnos Constructors
-Loom_Hypnos hypnos(manager, HYPNOS_VERSION::V3_3, TIME_ZONE::PST);
+Loom_Hypnos hypnos(manager, HYPNOS_VERSION::V3_3, TIME_ZONE::PST, false);
 TimeSpan sleepInterval;
 
   // Sensor Module Constructors from Loom
 Loom_ADS1115 ads(manager);
 Loom_MS5803 ms(manager, 118);
-Loom_VCNL4030 vcnl(manager);
+Loom_VCNL4020 vcnl(manager);
 //============================================================
 
 
 // ---- CHECKING THE STATE OF THE POWER RAIL ENABLE PINS ----
 //====================================================================================
 // Look at the state of pins 5 and 6 to determine if rails are enabled
-bool is3VEnabled() { return digitalRead(5) == LOW; }
-bool is5VEnabled() { return digitalRead(6) == HIGH; }
+bool is3VEnabled() { return digitalRead(5) == LOW; } // 5V rails is logic LOW
+bool is5VEnabled() { return digitalRead(6) == HIGH; } // 3V3 is logic HIGH
 
 void printRailState() {
   Serial.print("3.3V rail: "); Serial.println(is3VEnabled() ? "ON" : "OFF");
@@ -112,7 +115,7 @@ void printRailState() {
 
 
 
-// ---- TAKE DATA, SENSOR CALIBRATION & TESTING ----
+// ---- TAKE DATA, SENSOR CONNECTION TEST ----
 //====================================================================================
 
 
@@ -130,9 +133,40 @@ bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
   if (Wire.requestFrom(addr, len) != len) return false;
   for (uint8_t i = 0; i < len; i++) {
     buf[i] = Wire.read(); // look at each byte on the current register 
+    Serial.print("Register byte reads: "); Serial.println(buf[i]);
   }
 
   return true;
+}
+
+void scanI2C() {
+  Serial.println("Scanning I2C bus...");
+  uint8_t count = 0;
+
+  for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    if (i2cPing(addr) && knownDevice(addr) != "(unknown)") {
+      Serial.print("  Found device at 0x");
+      if (addr < 0x10) Serial.print("0");
+      Serial.print(addr, HEX);
+      Serial.print("  ");
+      Serial.println(knownDevice(addr));
+      count++;
+    }
+  }
+
+  Serial.print("Done. "); Serial.print(count); Serial.println(" device(s) found.");
+}
+
+// Labels for the addresses you expect on the SmartRock
+const char* knownDevice(uint8_t addr) {
+  switch (addr) {
+    case 0x48: return "(ADS1115)";
+    case 0x60: return "(VCNL4030X01)";
+    case 0x68: return "(DS3231 RTC on Hypnos)";
+    case 0x73: return "(DFRobot O2)";
+    case 0x76: return "(MS5803)";
+    default:   return "(unknown)";
+  }
 }
 
 void checkSensors() {
@@ -142,13 +176,14 @@ void checkSensors() {
   if (!i2cPing(0x48)) Serial.println("ADS1115: NOT FOUND");
   else if (readRegs(0x48, 0x01, b, 2)) {
     Serial.print("ADS1115 config: 0x"); Serial.println((b[0] << 8) | b[1], HEX);
+    Serial.println("ADS115 OK");
     // Power-on default is 0x8583. Bit 15 = 1 means idle (not mid-conversion).
   }
 
   // VCNL4030x01: product ID register (0x = command, 0x = ID)
   if (!i2cPing(vcnl4030_addr)) {
     Serial.println("VCNL4030X01: NOT FOUND");
-  } else if (readRegs(vcnl4030_ADDR, vcnl4030_ID_reg, b, 2)) {
+  } else if (readRegs(vcnl4030_addr, vcnl4030_ID_reg, b, 2)) {
     Serial.print("VCNL ID low: 0x");  Serial.println(b[0], HEX);  // expect 80
     Serial.print("VCNL ID high: 0x"); Serial.println(b[1], HEX);  // version code
   } else {
@@ -159,6 +194,7 @@ void checkSensors() {
   if (!i2cPing(ms5803_addr)) {
     Serial.println("MS5803: NOT FOUND");
   } else {
+    Serial.println("MS5803 Found: Checking the state of the sensor...");
     Wire.beginTransmission(ms5803_addr); Wire.write(0x1E); Wire.endTransmission();
     delay(3);
     uint8_t b[2];
@@ -241,46 +277,42 @@ void take_data(float, float, float, float, bool);
 
 //============================================================
 
-
 void setup() {
   
     // Wait 20 seconds for the serial console to open
   manager.beginSerial();
 
   Serial.println("---Begin Test Script---");
+  presetRTC();        // ← new
 
   /* 
     Enable & test the hypnos rails
     Pin 5 controls 3.3V rail
     Pin 6 controls 5V rail
   */
-
+  
 
   hypnos.enable();
-  hypnos.set_custom_time();
+  //hypnos.set_custom_time();
   printRailState();
   hypnos.checkVoltage(3.7);
-  uint32_t readVoltageFeather3V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
-  uint32_t readVoltageFeather5V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
-  Serial.println("FeatherM0 reads 3.3V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather3V); 
-  Serial.println("FeatherM0 reads 5V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather5V); 
-
+  float vbat = analogRead(A7) * 2.0f * 3.3f / 4095.0f;
+  Serial.print("Battery voltage (A7): ");
+  Serial.println(vbat, 3); // 3 decimal places  
 
   manager.initialize();
-
-
 
     // Gets sleep interval from SD card
   sleepInterval = hypnos.getConfigFromSD("SD_config.json");
     // Register the ISR and attach to the interrupt
   hypnos.registerInterrupt(isrTrigger);
-
+  scanI2C();
+  checkSensors();
 }
 
 void loop() {
   // Check VCNL4030x01:
-  checkSensors();
-  delay(3000);
+  delay(1000);
 }
 
 void isrTrigger(){
