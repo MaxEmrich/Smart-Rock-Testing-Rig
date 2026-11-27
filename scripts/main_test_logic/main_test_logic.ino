@@ -13,7 +13,7 @@
 #include <Hardware/Loom_Hypnos/Loom_Hypnos.h>
 #include <Sensors/I2C/Loom_ADS1115/Loom_ADS1115.h>
 #include <Sensors/I2C/Loom_MS5803/Loom_MS5803.h>
-#include <Sensors/I2C/Loom_VCNL4030/Loom_VCNL4030.h>
+//#include <Sensors/I2C/Loom_VCNL4030/Loom_VCNL4030.h>
 #include <Sensors/Loom_Analog/Loom_Analog.h>
 #include <Wire.h>
 #include <Adafruit_SleepyDog.h>
@@ -34,7 +34,7 @@ TimeSpan sleepInterval;
   // Sensor Module Constructors from Loom
 Loom_ADS1115 ads(manager);
 Loom_MS5803 ms(manager, 118);
-Loom_VCNL4030 vcnl(manager);
+//Loom_VCNL4030 vcnl(manager);
 //============================================================
 
 
@@ -83,21 +83,35 @@ RTC_DS3231 rtc;
 
 // ---- ERROR HANDLING & LOGGING INTERFACE ----
 //============================================================
-typedef enum {
-  OK,
-  ERR_TIMEOUT,
-  ERR_NO_SENSOR,
-  ERR_CALIBRATION,
-} statusCode_t;
+enum class Level {Debug, Pass, Warning, Error, Info, Default};
 
-// logSD -- general logging function, apply the enums and make docs for logging (ask Owen/Tyler -- maybe Loom team)
-void logSD()(const char* msg) {
+const char* levelName(Level level) {
+  switch (level) {
+    case Level::Debug :
+      return "DEBUG: ";
+    case Level::Pass :
+      return "PASS: ";
+    case Level::Warning :
+      return "WARNING: ";
+    case Level::Info :
+      return "INFO: ";
+    case Level::Error :
+      return "ERROR: ";
+    case Level::Default:
+      return " ";
+  }
+  return "?";
+}
+
+// TO-DO: logSD -- general logging function, apply the enums and make docs for logging (ask Owen/Tyler -- maybe Loom team)
+void logSD(Level level, const char* msg) {
   DateTime t = hypnos.getCurrentTime();
-  char line[200]; // Hmmmm -- make sure this is long enough -- Max plz remember to come back here... 
-  snprintf(line, sizeof line, "%04u-%02u-%02u %02u:%02u:%02u,%s",
-           t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second(), msg);
+  char line[200]; // Hmmmm -- make sure this is long enough -- Max plz remember to come back here... MAXIMUM size of message is 200 characters, around 20 words
+  snprintf(line, sizeof line, "[%04u-%02u-%02u %02u:%02u:%02u,%s],%s",
+           t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second(), levelName(level), msg);
 
-  hypnos.getSDManager()->writeLineToFile("log.txt", line); // add functionality to add new txt file for every log -- no overwrites 
+  Serial.println(line);
+  hypnos.getSDManager()->writeLineToFile("log.txt", line); // TO-DO: add functionality to add new txt file for every log -- no overwrites
 }
 //============================================================
 
@@ -110,10 +124,20 @@ bool is3VEnabled() { return digitalRead(5) == LOW; }
 bool is5VEnabled() { return digitalRead(6) == HIGH; }
 
 void printRailState() {
-  Serial.print("3.3V rail: "); Serial.println(is3VEnabled() ? "ON" : "OFF");
-  Serial.print("5V rail: ");   Serial.println(is5VEnabled()  ? "ON" : "OFF");
+  if (is3VEnabled() == false) {
+    logSD(Level::Warning, "3V3 could not be read from pin 5");
+  } else {
+    logSD(Level::Pass, "3V3 was read on pin 5");
+  }
+
+  if (is5VEnabled() == false) {
+    logSD(Level::Warning, "5V could not be read from pin 6");
+  } else {
+    logSD(Level::Pass, "5V was read on pin 6");
+  }
+
   if (is3VEnabled() && is5VEnabled()) {
-    Serial.println("Digital pins 5 and 6 are set to ON...");
+    logSD(Level::Pass, "Digital pins 5 and 6 are set to ON...");
   }
 }
 //====================================================================================
@@ -131,11 +155,19 @@ bool i2cPing(uint8_t addr) {
 }
 
 // 
-bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
+bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) { 
   Wire.beginTransmission(addr);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;  // repeated start -- returning 0 means the sensor acknowledged 
-  if (Wire.requestFrom(addr, len) != len) return false;
+  if (Wire.endTransmission(false) != 0) { 
+    logSD(Level::Info, "Wire transmission failed");
+    return false;  // repeated start -- returning 0 means the sensor acknowledged 
+  }
+
+  if (Wire.requestFrom(addr, len) != len) {
+    logSD(Level::Info, "Wire transmission length is incorrect, failed transmission");
+    return false;
+  }
+
   for (uint8_t i = 0; i < len; i++) {
     buf[i] = Wire.read(); // look at each byte on the current register 
   }
@@ -147,47 +179,51 @@ void checkSensors() {
   uint8_t b[2]; // this buffer is for reading a single 16-bit register and splitting it into 2 registers -- bc i2c only moves 1 byte at a time
 
   // ADS1115: read config register (0x01)
-  if (!i2cPing(0x48)) Serial.println("ADS1115: NOT FOUND");
+  if (!i2cPing(0x48)) {
+    logSD(Level::Default, "ADS1115: NOT FOUND");
+  }
   else if (readRegs(0x48, 0x01, b, 2)) {
-    Serial.print("ADS1115 config: 0x"); Serial.println((b[0] << 8) | b[1], HEX);
+    char buf[40];
+    snprintf(buf, sizeof buf, "ADS1115 config: 0x%04X", (b[0] << 8) | b[1]);
+    logSD(buf, Level::Default);
     // Power-on default is 0x8583. Bit 15 = 1 means idle (not mid-conversion).
   }
 
   // VCNL4030x01: product ID register (0x = command, 0x = ID)
   if (!i2cPing(vcnl4030_addr)) {
-    Serial.println("VCNL4030X01: NOT FOUND");
+    logSD("VCNL4030X01: NOT FOUND");
   } else if (readRegs(vcnl4030_ADDR, vcnl4030_ID_reg, b, 2)) {
-    Serial.print("VCNL ID low: 0x");  Serial.println(b[0], HEX);  // expect 80
-    Serial.print("VCNL ID high: 0x"); Serial.println(b[1], HEX);  // version code
+    Serial.print("VCNL ID low: 0x");  logSD(b[0], HEX);  // expect 80
+    Serial.print("VCNL ID high: 0x"); logSD(b[1], HEX);  // version code
   } else {
-    Serial.println("VCNL4030X01: ID read failed");
+    logSD("VCNL4030X01: ID read failed");
   }
 
   // MS5803: no status or ID register, so ping and check the calibration PROM (NOTE: MS5803 uses PROM not EEPROM, can't change this value)
   if (!i2cPing(ms5803_addr)) {
-    Serial.println("MS5803: NOT FOUND");
+    logSD(Level::Default,"MS5803: NOT FOUND");
   } else {
     Wire.beginTransmission(ms5803_addr); Wire.write(0x1E); Wire.endTransmission();
     delay(3);
     uint8_t b[2];
     if (!readRegs(ms5803_addr, 0xA2, b, 2)) { // PROM coefficient C1, asks to get PROM ready for read
-      Serial.println("MS5803: read failed");
+      logSD("MS5803: read failed");
     } else {
       uint16_t c1 = (b[0] << 8) | b[1]; // combine 2 bytes back into 1 
-      Serial.println((c1 == 0 || c1 == 0xFFFF) ? "MS5803: PROM bad" : "MS5803: OK");
+      logSD((c1 == 0 || c1 == 0xFFFF) ? "MS5803: PROM bad" : "MS5803: OK");
     }
   }
 
   uint8_t d[3];
   if (!i2cPing(dfrobotO2_addr)) {
-    Serial.println("O2 sensor: NOT FOUND");
+    logSD("O2 sensor: NOT FOUND");
     // read directly on register BEFORE calling DFROBOT's code (note that I'm doing this bc DFROBOT's code is somewhat poorly documented, and DFROBOT has no ID register to check)
   } else if (readRegs(dfrobotO2_addr, 0x03, d, 3)) {
     // d[0] = integer part, d[1] = tenths, d[2] = hundredths (IMPORTANT NOTE: raw, NOT yet calibrated)
     Serial.print("O2 raw: ");
     Serial.print(d[0]); Serial.print(" ");
     Serial.print(d[1]); Serial.print(" ");
-    Serial.println(d[2]);
+    logSD(d[2]);
   }
 }  
 
@@ -197,14 +233,14 @@ void checkSensors() {
 void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mode){
 
     // Troubleshooting print 2
-  if(troubleshooting_mode==1){Serial.println("Begin Taking Data");}
+  if(troubleshooting_mode==1){logSD("Begin Taking Data");}
 
     // Measure and package the data from the Loom modules into JSON packet
   manager.measure();
   manager.package();
 
     // Troubleshooting print 3
-  if(troubleshooting_mode==1){Serial.println("Measured Data");}
+  if(troubleshooting_mode==1){logSD("Measured Data");}
 //===========================
   // Applying Calibration Equations
   
@@ -213,7 +249,7 @@ void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mo
     // This equation converts the measured infrared backscatter (proximity) into Turbidity in NTU
   float Turb = ((vcnl.readProximity()) * Tm + Tb); // Tm and Tb are the passed in slope and y-intercept from the beginning of void loop()
     // Troubleshooting print 4
-  if(troubleshooting_mode==1){Serial.println("EC and Turbidity Values Calculated");}
+  if(troubleshooting_mode==1){logSD("EC and Turbidity Values Calculated");}
  //===========================
   
     // Adds data under "Sensor Values" to the JSON packet
@@ -227,14 +263,14 @@ void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mo
   
 
     // Troubleshooting print 5
-  if(troubleshooting_mode==1){Serial.println("Data Added to Packet");}
+  if(troubleshooting_mode==1){logSD("Data Added to Packet");}
 
     // Print the current JSON packet to Serial Monitor and log to SD card
   manager.display_data();                   
   hypnos.logToSD();
   
     // Troubleshooting print 6
-  if(troubleshooting_mode==1){Serial.println("Packet Logged to SD Card");}
+  if(troubleshooting_mode==1){logSD("Packet Logged to SD Card");}
 }
 //====================================================================================
 
@@ -255,7 +291,7 @@ void setup() {
     // Wait 20 seconds for the serial console to open
   manager.beginSerial();
 
-  Serial.println("---Begin Test Script---");
+  logSD("---Begin Test Script---");
 
   /* 
     Enable & test the hypnos rails
@@ -270,8 +306,8 @@ void setup() {
   hypnos.checkVoltage(3.7);
   uint32_t readVoltageFeather3V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
   uint32_t readVoltageFeather5V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
-  Serial.println("FeatherM0 reads 3.3V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather3V); 
-  Serial.println("FeatherM0 reads 5V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather5V); 
+  logSD("FeatherM0 reads 3.3V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather3V); 
+  logSD("FeatherM0 reads 5V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather5V); 
 
 
   manager.initialize();
