@@ -1,4 +1,3 @@
-```c++
 /**
  * In lab use case example for the SmartRock project
  * IN DEVELOPMENT CODE - MAY BE UNSTABLE
@@ -160,4 +159,3 @@ void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mo
   if(troubleshooting_mode==1){Serial.println("Packet Logged to SD Card");}
 }
 //============================================================
-```

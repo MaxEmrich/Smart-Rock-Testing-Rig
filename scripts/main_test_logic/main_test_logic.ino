@@ -13,13 +13,15 @@
 #include <Hardware/Loom_Hypnos/Loom_Hypnos.h>
 #include <Sensors/I2C/Loom_ADS1115/Loom_ADS1115.h>
 #include <Sensors/I2C/Loom_MS5803/Loom_MS5803.h>
-//#include <Sensors/I2C/Loom_VCNL4030/Loom_VCNL4030.h>
+#include <Sensors/I2C/Loom_VCNL4020/Loom_VCNL4020.h>
 #include <Sensors/Loom_Analog/Loom_Analog.h>
 #include <Wire.h>
 #include <Adafruit_SleepyDog.h>
 #include <RTClib.h>
 #include <SdFat.h>
+#include "DFRobot_OxygenSensor.h
 //============================================================
+
 
 // ---- LOOM MANAGER, HYPNOS, & SENSOR CONSTRUCTORS ----
 //============================================================
@@ -34,7 +36,7 @@ TimeSpan sleepInterval;
   // Sensor Module Constructors from Loom
 Loom_ADS1115 ads(manager);
 Loom_MS5803 ms(manager, 118);
-//Loom_VCNL4030 vcnl(manager);
+Loom_VCNL4020 vcnl(manager);
 //============================================================
 
 
@@ -78,6 +80,19 @@ const uint8_t dfrobotO2_addr = 0x73;
 const uint8_t vcnl4030_ID_reg = 0x0E;
 const uint8_t ms5803_PROM_reg = 0xAE;
 
+  // O2 variables 
+bool has_calibrated;
+bool first_loop;
+float startTime;
+float O2_scaling_factor = 0.0;  // scaling factor (this will change later)
+float correctedO2 = 0.0;
+float O2_offset = 0.0;
+bool O2_sensor_good = false;
+
+#define Oxygen_IICAddress ADDRESS_3
+#define COLLECT_NUMBER 10  // collect number, the collection range is 1-100.
+DFRobot_OxygenSensor oxygen;
+
 RTC_DS3231 rtc;
 //============================================================
 
@@ -114,7 +129,6 @@ void logSD(Level level, const char* msg) {
   hypnos.getSDManager()->writeLineToFile("log.txt", line); // TO-DO: add functionality to add new txt file for every log -- no overwrites
 }
 //============================================================
-
 
 
 // ---  CHECKING THE STATE OF THE POWER RAIL ENABLE PINS ----
@@ -159,12 +173,12 @@ bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
   Wire.beginTransmission(addr);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) { 
-    logSD(Level::Info, "Wire transmission failed");
+    logSD(Level::Error, "Wire transmission failed");
     return false;  // repeated start -- returning 0 means the sensor acknowledged 
   }
 
   if (Wire.requestFrom(addr, len) != len) {
-    logSD(Level::Info, "Wire transmission length is incorrect, failed transmission");
+    logSD(Level::Error, "Wire transmission length is incorrect, failed transmission");
     return false;
   }
 
@@ -180,67 +194,73 @@ void checkSensors() {
 
   // ADS1115: read config register (0x01)
   if (!i2cPing(0x48)) {
-    logSD(Level::Default, "ADS1115: NOT FOUND");
+    logSD(Level::Error, "ADS1115: NOT FOUND");
   }
   else if (readRegs(0x48, 0x01, b, 2)) {
     char buf[40];
     snprintf(buf, sizeof buf, "ADS1115 config: 0x%04X", (b[0] << 8) | b[1]);
-    logSD(buf, Level::Default);
+    logSD(Level::Default, buf);
     // Power-on default is 0x8583. Bit 15 = 1 means idle (not mid-conversion).
   }
 
   // VCNL4030x01: product ID register (0x = command, 0x = ID)
   if (!i2cPing(vcnl4030_addr)) {
-    logSD("VCNL4030X01: NOT FOUND");
-  } else if (readRegs(vcnl4030_ADDR, vcnl4030_ID_reg, b, 2)) {
-    Serial.print("VCNL ID low: 0x");  logSD(b[0], HEX);  // expect 80
-    Serial.print("VCNL ID high: 0x"); logSD(b[1], HEX);  // version code
+    logSD(Level::Error, "VCNL4030X01: NOT FOUND");
+  } else if (readRegs(vcnl4030_addr, vcnl4030_ID_reg, b, 2)) {
+    Serial.print("VCNL ID low: 0x");  
+    //logSD(Level::Info, b[0]);  // expect 80
+    
+    Serial.print("VCNL ID high: 0x"); 
+    //logSD(Level::Info, b[1]);  // version code
   } else {
-    logSD("VCNL4030X01: ID read failed");
+    logSD(Level::Warning, "VCNL4030X01: ID read failed");
   }
 
   // MS5803: no status or ID register, so ping and check the calibration PROM (NOTE: MS5803 uses PROM not EEPROM, can't change this value)
   if (!i2cPing(ms5803_addr)) {
-    logSD(Level::Default,"MS5803: NOT FOUND");
+    logSD(Level::Error,"MS5803: NOT FOUND");
   } else {
     Wire.beginTransmission(ms5803_addr); Wire.write(0x1E); Wire.endTransmission();
     delay(3);
     uint8_t b[2];
     if (!readRegs(ms5803_addr, 0xA2, b, 2)) { // PROM coefficient C1, asks to get PROM ready for read
-      logSD("MS5803: read failed");
+      logSD(Level::Warning, "MS5803: read failed");
     } else {
       uint16_t c1 = (b[0] << 8) | b[1]; // combine 2 bytes back into 1 
-      logSD((c1 == 0 || c1 == 0xFFFF) ? "MS5803: PROM bad" : "MS5803: OK");
+      logSD(Level::Warning, (c1 == 0 || c1 == 0xFFFF) ? "MS5803: PROM bad" : "MS5803: OK");
     }
   }
 
   uint8_t d[3];
   if (!i2cPing(dfrobotO2_addr)) {
-    logSD("O2 sensor: NOT FOUND");
+    logSD(Level::Error, "O2 sensor: NOT FOUND");
     // read directly on register BEFORE calling DFROBOT's code (note that I'm doing this bc DFROBOT's code is somewhat poorly documented, and DFROBOT has no ID register to check)
   } else if (readRegs(dfrobotO2_addr, 0x03, d, 3)) {
     // d[0] = integer part, d[1] = tenths, d[2] = hundredths (IMPORTANT NOTE: raw, NOT yet calibrated)
     Serial.print("O2 raw: ");
     Serial.print(d[0]); Serial.print(" ");
     Serial.print(d[1]); Serial.print(" ");
-    logSD(d[2]);
   }
 }  
+
+
+  // Measures and packages sensor readings which are displayed to the serial monitor and sent to the SD card
+void take_EC_data(float, float, float, float, bool);
 
   // Smart Rock function to measure, package, calibrate, and display data 
   // m: calibration slopes (EC and Turbidity)
   // b: calibration y-intercepts (EC and Turbidity)
-void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mode){
+void take_EC_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mode){
 
     // Troubleshooting print 2
-  if(troubleshooting_mode==1){logSD("Begin Taking Data");}
+  if(troubleshooting_mode==1){logSD(Level::Info, "Begin Taking Data");}
 
     // Measure and package the data from the Loom modules into JSON packet
   manager.measure();
   manager.package();
 
     // Troubleshooting print 3
-  if(troubleshooting_mode==1){logSD("Measured Data");}
+  if(troubleshooting_mode==1){logSD(Level::Info, "Measured Data");}
 //===========================
   // Applying Calibration Equations
   
@@ -249,9 +269,23 @@ void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mo
     // This equation converts the measured infrared backscatter (proximity) into Turbidity in NTU
   float Turb = ((vcnl.readProximity()) * Tm + Tb); // Tm and Tb are the passed in slope and y-intercept from the beginning of void loop()
     // Troubleshooting print 4
-  if(troubleshooting_mode==1){logSD("EC and Turbidity Values Calculated");}
- //===========================
+  if(troubleshooting_mode==1){logSD(Level::Info, "EC and Turbidity Values Calculated");}
+ //===========================  
   
+
+    // Troubleshooting print 5
+  if(troubleshooting_mode==1){logSD(Level::Info, "Data Added to Packet");}
+
+    // Print the current JSON packet to Serial Monitor and log to SD card
+  manager.display_data();                   
+  hypnos.logToSD();
+  
+    // Troubleshooting print 6
+  if(troubleshooting_mode==1){logSD(Level::Info, "Packet Logged to SD Card");}
+}
+//====================================================================================
+
+/*
     // Adds data under "Sensor Values" to the JSON packet
   manager.addData("MS5803", "Pressure", ms.getPressure());          // MS5803 Pressure
   manager.addData("MS5803", "Temperature", ms.getTemperature());    // MS5803 Temperature
@@ -259,29 +293,10 @@ void take_data(float ECm, float ECb, float Tm, float Tb, bool troubleshooting_mo
   manager.addData("VCNL4030x01","Proximity", vcnl.readProximity());    // VCNL4030x01 Proximity
   manager.addData("Analog Values","Conductivity", EC);              // Calibrated EC in uS/cm
   manager.addData("Analog Values","Turbidity", Turb);              //Calibrated Turbidity
-  
-  
-
-    // Troubleshooting print 5
-  if(troubleshooting_mode==1){logSD("Data Added to Packet");}
-
-    // Print the current JSON packet to Serial Monitor and log to SD card
-  manager.display_data();                   
-  hypnos.logToSD();
-  
-    // Troubleshooting print 6
-  if(troubleshooting_mode==1){logSD("Packet Logged to SD Card");}
-}
-//====================================================================================
-
-
-
+*/
 
   // Called when the interrupt is triggered 
 void isrTrigger();
-
-  // Measures and packages sensor readings which are displayed to the serial monitor and sent to the SD card
-void take_data(float, float, float, float, bool);
 
 //============================================================
 
@@ -291,7 +306,7 @@ void setup() {
     // Wait 20 seconds for the serial console to open
   manager.beginSerial();
 
-  logSD("---Begin Test Script---");
+  logSD(Level::Info, "---Begin Test Script---");
 
   /* 
     Enable & test the hypnos rails
@@ -299,20 +314,56 @@ void setup() {
     Pin 6 controls 5V rail
   */
 
-
   hypnos.enable();
   hypnos.set_custom_time();
   printRailState();
   hypnos.checkVoltage(3.7);
-  uint32_t readVoltageFeather3V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
-  uint32_t readVoltageFeather5V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
-  logSD("FeatherM0 reads 3.3V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather3V); 
-  logSD("FeatherM0 reads 5V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather5V); 
+  // uint32_t readVoltageFeather3V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
+  // uint32_t readVoltageFeather5V = analogRead(A7) * 2.0 * 3.3 / 1024.0;
+  // logSD("FeatherM0 reads 3.3V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather3V); 
+  // logSD("FeatherM0 reads 5V rail voltage from A7 pin as: "); Serial.print(readVoltageFeather5V); 
 
+  startTime = 0.0;
+  has_calibrated = false;
+  first_loop = true;
+  
+  hypnos.enable();  // turn on SD rail (and O2 rail)
+  delay(100);       // *** important ***
+
+  manager.beginSerial();  // sets up manager serial logging
+  manager.initialize();  // <- calls Hypnos::initializeSD() which runs SD.begin()
+                         //    RETURNS HERE ONLY if SD mount succeeded
+
+  delay(300);
+  // Gets sleep interval from SD card
+  sleepInterval = hypnos.getConfigFromSD("SD_config.json");
+  // Register the ISR and attach to the interrupt
+  hypnos.registerInterrupt(isrTrigger);
+
+  Wire.begin();
+  for (byte a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      Serial.print("Found device at 0x"); // Find the address of all I2C devices
+      Serial.println(a, HEX);
+    }
+  }
+
+  // Oxygen sensor init
+  if (!oxygen.begin(Oxygen_IICAddress)) {
+    Serial.println("I2C device number error!");
+    delay(1000);
+  } else {
+    O2_sensor_good = true;
+  }
+  Serial.println("Oxygen sensor OK");
+  /* ---------- ONE-TIME CALIBRATION ----------
+     Run once in clean outdoor air, then
+     comment this line out. Don’t overwrite
+     the key on every reboot.  */
+  //oxygen.calibrate(20.9);
 
   manager.initialize();
-
-
 
     // Gets sleep interval from SD card
   sleepInterval = hypnos.getConfigFromSD("SD_config.json");
@@ -324,15 +375,115 @@ void setup() {
 bool checked_sensors = false; 
 
 void loop() {
-
+  // CHECK SENSORS
+  // ===========================
   if (checked_sensors == false) {
     checkSensors();
     checked_sensors = true;
   }
+  delay(500);
+  // ===========================
+
+                                                      // CALIBRATIONS --- bucket to bucket
+                                                      // ================================
+                                            // IDEA: Maybe use AT+ commands to cycle between calibrations
+  // EC CALIBRATION                                  
+  //====================================================================================
+  // Set constants, these should be changed to match the intended use
+
+    // Experimentally determined EC and Turbidity calibration coefficients
+    // These are different for each Smart Rock, insert the proper values from calibration
+  float EC_slope = 0.00;      // EC calibration slope 
+  float EC_intercept = 0.00;  // EC calibration y-intercept 
+  float Turbidity_slope = 0.00;      // Turbidity calibration slope
+  float Turbidity_intercept = 0.00;  // Turbidity calibration y-intercept
+
+    // Troubleshooting mode enables extra status prints in the serial Monitor
+  bool troubleshooting_mode = 1; // 1 == on, 0 == off
+  take_EC_data(EC_slope, EC_intercept, Turbidity_slope, Turbidity_intercept, troubleshooting_mode);
+  //============================================================
+
+  // O2 CALIBRATION                                  
+  //====================================================================================
+   // --- Read O2 concentration directly from sensor (register 0x03 = %vol * 1000) --- REMEMBER: This is according to DFROBOT's backend code
+  uint16_t rawO2 = 0;
+  float o2Percent = NAN;
+
+  if (O2_sensor_good) {
+    Wire.beginTransmission(Oxygen_IICAddress);
+    Wire.write(0x03);
+    Wire.endTransmission();
+
+    delay(100);
+    Wire.requestFrom(Oxygen_IICAddress, (uint8_t)2);
+    delay(100);
+  }
+
+  if (Wire.available() == 2) {
+    uint8_t msb = Wire.read();
+    uint8_t lsb = Wire.read();
+    rawO2 = ((uint16_t)msb << 8) | lsb;
+    o2Percent = rawO2 / 1000.0;
+  } else {
+    Serial.println("Warning: I2C read failed, skipping measurement.");
+    o2Percent = NAN;   // don’t reuse previous value
+  }
+  delay(100);
+
+
+  // -----------------------------------------------------------------------------
+  // DEFINING THE CALIBRATION CONSTANT -------------------------------------------
+  // -----------------------------------------------------------------------------
+  if (first_loop == true) {
+    O2_offset = 20.9 - o2Percent;
+    // Note: use averaging of first few samples:
+    // take multiple readings, average them, then compute O2_offset
+    //oxygen.calibrate(20.9, 26000);
+  }
+  first_loop = false;
+  correctedO2 = o2Percent + O2_offset;
+  // -----------------------------------------------------------------------------
+  // -----------------------------------------------------------------------------
+  // -----------------------------------------------------------------------------
+
+  // // ---- Apply linear correction: scale 26% (or any other value above or below 20.9%) reading to 20.9% ----
+  // if (first_loop) O2_scaling_factor = o2Percent;
+  // float correctedO2 = (o2Percent / O2_scaling_factor) * 20.9; // Fix this so that this works with whatever value the O2 sensor reads initially (for some period of time, take an average)
+
+  // ---- Print / log ----
+  Serial.print("Raw O2 register: ");
+  Serial.println(rawO2);
+  Serial.print("Raw O2 (% vol): ");
+  Serial.println(o2Percent);
+  Serial.print("O2 Offset: ");
+  Serial.println(O2_offset);
+  Serial.print("Corrected O2 (% vol): ");
+  Serial.println(correctedO2);
+
+  // Use this instead of getOxygenData()
+  manager.measure();
+  manager.package();
+  manager.addData("DFROBOT", "O2 Vol %", correctedO2);
+  manager.addData("DFROBOT", "Raw O2 %", rawO2);
+  manager.addData("DFROBOT", "O2 Offset%", O2_offset);
+
+  manager.addData("MS5803", "Pressure", ms.getPressure());
+  manager.addData("MS5803", "Temperature", ms.getTemperature());
+  manager.display_data(); 
+  //manager.display_data();
+  hypnos.logToSD();
+
+  hypnos.setInterruptDuration(sleepInterval); // this variable is now USER SET <---- !!! 
+  hypnos.reattachRTCInterrupt();
+
+  // Serial.print("CURRENT TIME ELAPSED SINCE START (s): ");
+  // Serial.println(startTime);
+
+  hypnos.sleep(false);
+  //==================================================================================== 
 
 
 
-  delay(3000);
 }
 
 void isrTrigger(){
